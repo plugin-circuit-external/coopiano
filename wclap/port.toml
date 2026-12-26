@@ -1,0 +1,17 @@
+title = "coopiano"
+description = "A physically modelled piano without samples: hammers, strings, soundboard, sympathetic resonance and a room"
+authors = ["Peter Cooper"]
+license = "MIT"
+homepage = "https://github.com/peterc/coopiano"
+
+[upstream]
+repository = "https://github.com/peterc/coopiano"
+commit = "bba9e06713552fadf33d93490526ae9c2ab66112"
+changes = "Wrapped as a CLAP instrument with an editor of its own. The body's convolution is spread over each block and hammer strikes are solved while playing instead of all at the start."
+
+[[component]]
+name = "open-webclap"
+license = "MIT"
+url = "https://github.com/andremichelle/open-webclap/tree/006dc71da24c7498809fed31e55fb9a16c4519d4"
+paths = ["wclap/module.cpp"]
+notice = ["wclap/licenses/open-webclap.txt"]

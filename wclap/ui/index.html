@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>coopiano</title>
+<!--
+    The three parameters of module.cpp as knobs. Messages are text: "hello", "begin <id>", "set <id> <value>" and
+    "end <id>" go to the plugin, "value <id> <value> <text>" comes back.
+    Black lacquer, ivory and the red felt that lies along a piano's keys.
+-->
+<style>
+:root { --lacquer: #141213; --edge: #2b2728; --ivory: #efe8d8; --dim: #a89f90; --felt: #a3263a; font-size: min(100vw / 30, 100vh / 15); }
+* { box-sizing: border-box; margin: 0; user-select: none; -webkit-user-select: none; }
+html, body { height: 100%; overflow: hidden; background: var(--lacquer); color: var(--ivory); }
+body { display: grid; place-content: center; font-family: Georgia, "Times New Roman", serif; }
+main { width: 30rem; height: 15rem; display: grid; grid-template-rows: 3.1rem 0.25rem 1fr; }
+header { display: flex; align-items: baseline; justify-content: space-between; padding: 0.85rem 1.5rem 0; }
+h1 { font-size: 1.35rem; font-weight: 400; letter-spacing: 0.01em; }
+header span { font-size: 0.8rem; font-style: italic; color: var(--dim); }
+hr { border: 0; background: var(--felt); }
+section { display: grid; grid-template-columns: repeat(3, 1fr); padding: 0.9rem 1rem 0; }
+.knob { display: grid; justify-items: center; align-content: start; cursor: ns-resize; touch-action: none; outline: none; border-radius: 0.5rem; }
+.knob:focus-visible { box-shadow: inset 0 0 0 0.08rem var(--dim); }
+.knob svg { width: 6.4rem; height: 6.4rem; display: block; }
+.knob .track, .knob .arc { fill: none; stroke-width: 5; stroke-linecap: round; stroke: var(--edge); }
+.knob .arc { stroke: var(--ivory); }
+.knob.moving .arc { stroke: #e0566c; }
+.knob circle { fill: #211e1f; stroke: #3a3536; stroke-width: 1; }
+.knob .hand { stroke: var(--ivory); stroke-width: 4; stroke-linecap: round; }
+.knob b { font-weight: 400; font-size: 1.05rem; margin-top: 0.1rem; }
+.knob output { font-size: 0.95rem; color: var(--dim); font-variant-numeric: tabular-nums lining-nums; margin-top: 0.15rem; }
+</style>
+</head>
+<body>
+<main>
+<header><h1>coopiano</h1><span>Peter Cooper</span></header>
+<hr>
+<section></section>
+</main>
+<script>
+"use strict"
+const parameters = [
+    {name: "Volume", min: -24, max: 12, initial: 0, from: 0, step: 0.5},
+    {name: "Reverb", min: 0, max: 1, initial: 0.3, from: 0, step: 0.01},
+    {name: "Sustain", min: 0, max: 1, initial: 0, from: 0, step: 0.01}
+]
+const send = text => window.parent.postMessage(new TextEncoder().encode(text).buffer, "*")
+
+const sweep = 135 // degrees to either side of the top
+const point = (degrees, radius) => {
+    const a = degrees * Math.PI / 180
+    return `${(50 + radius * Math.sin(a)).toFixed(2)} ${(50 - radius * Math.cos(a)).toFixed(2)}`
+}
+const arc = (a, b) => a === b ? "" : `M${point(a, 44)}A44 44 0 ${Math.abs(b - a) > 180 ? 1 : 0} ${b > a ? 1 : 0} ${point(b, 44)}`
+
+parameters.forEach((p, id) => {
+    const knob = document.createElement("div")
+    knob.className = "knob"
+    knob.tabIndex = 0
+    knob.setAttribute("role", "slider")
+    knob.setAttribute("aria-label", p.name)
+    knob.setAttribute("aria-valuemin", p.min)
+    knob.setAttribute("aria-valuemax", p.max)
+    knob.innerHTML = `<svg viewBox="0 0 100 100"><path class="track" d="${arc(-sweep, sweep)}"/><path class="arc"/>
+        <circle cx="50" cy="50" r="33"/><path class="hand"/></svg><b>${p.name}</b><output></output>`
+    document.querySelector("section").append(knob)
+
+    const angle = value => (value - p.min) / (p.max - p.min) * 2 * sweep - sweep
+    let gesture = null // while the pointer holds the knob: where it started
+    p.show = (value, text) => {
+        p.value = value
+        const a = angle(value)
+        knob.querySelector(".arc").setAttribute("d", arc(angle(p.from), a))
+        knob.querySelector(".hand").setAttribute("d", `M${point(a, 16)}L${point(a, 27)}`)
+        if (text !== undefined) {
+            knob.querySelector("output").textContent = text
+            knob.setAttribute("aria-valuetext", text)
+        }
+        knob.setAttribute("aria-valuenow", value)
+    }
+    p.held = () => gesture !== null
+    const set = value => {
+        const next = Math.min(p.max, Math.max(p.min, value))
+        if (next === p.value) return
+        p.show(next)
+        send(`set ${id} ${next}`)
+    }
+    const once = value => { // a whole gesture; within a drag it belongs to that one
+        if (!gesture) send(`begin ${id}`)
+        set(value)
+        if (!gesture) send(`end ${id}`)
+    }
+    const release = () => {
+        if (!gesture) return
+        gesture = null
+        knob.classList.remove("moving")
+        send(`end ${id}`)
+    }
+    knob.addEventListener("pointerdown", event => {
+        if (event.button !== 0 || gesture) return
+        knob.setPointerCapture(event.pointerId)
+        knob.classList.add("moving")
+        gesture = {y: event.clientY, value: p.value}
+        send(`begin ${id}`)
+    })
+    knob.addEventListener("pointermove", event => {
+        if (!gesture) return
+        const travel = 10 * parseFloat(getComputedStyle(document.documentElement).fontSize) // for the whole range
+        gesture.value += (gesture.y - event.clientY) / travel * (p.max - p.min) * (event.shiftKey ? 0.1 : 1)
+        gesture.value = Math.min(p.max, Math.max(p.min, gesture.value))
+        gesture.y = event.clientY
+        set(gesture.value)
+    })
+    knob.addEventListener("pointerup", release)
+    knob.addEventListener("pointercancel", release)
+    knob.addEventListener("lostpointercapture", release)
+    knob.addEventListener("dblclick", () => once(p.initial))
+    knob.addEventListener("wheel", event => {
+        event.preventDefault()
+        const delta = event.deltaY || event.deltaX // Shift turns the wheel sideways
+        if (delta !== 0) once(p.value - Math.sign(delta) * p.step * (event.shiftKey ? 0.2 : 1))
+    }, {passive: false})
+    knob.addEventListener("keydown", event => {
+        const moves = {ArrowUp: p.step, ArrowRight: p.step, ArrowDown: -p.step, ArrowLeft: -p.step, PageUp: 10 * p.step, PageDown: -10 * p.step}
+        if (event.key in moves) once(p.value + moves[event.key])
+        else if (event.key === "Home") once(p.min)
+        else if (event.key === "End") once(p.max)
+        else return
+        event.preventDefault()
+    })
+    p.show(p.initial, "")
+})
+
+window.addEventListener("message", event => {
+    if (event.source !== window.parent || !(event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data))) return
+    const match = /^value (\d+) (\S+) (.*)$/.exec(new TextDecoder().decode(event.data))
+    const p = match && parameters[Number(match[1])]
+    if (!p) return
+    p.show(p.held() ? p.value : Number(match[2]), match[3]) // the hand on the knob wins
+})
+window.addEventListener("contextmenu", event => event.preventDefault())
+send("hello")
+</script>
+</body>
+</html>

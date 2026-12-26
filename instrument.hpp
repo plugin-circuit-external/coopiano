@@ -5,6 +5,9 @@
 #include "piano.hpp"
 #include "reverb.hpp"
 #include "streaming_soundboard.hpp"
+#include <atomic>
+#include <memory>
+#include <new>
 
 namespace instrument {
 struct Settings {
@@ -87,73 +90,122 @@ public:
 // One immutable response for every physical key and incoming MIDI velocity.
 // The velocity curve is baked into the bank: exact mapped values, no rounding
 // to a different velocity or interpolation. Workspaces belong to the audio owner.
-// A lazy bank starts empty: its owner builds each response before the first
-// note that needs it (build), where a full bank solves all 88*127 up front.
-// A build may run in slices of bounded work, one response at a time.
+// A lazy bank starts empty and is filled by one StrikeBuilder, on any thread:
+// a response is published once, complete, and stays until the bank goes.
 class StrikeBank {
     const std::vector<piano::Key>& keys_; // the engine's, which outlives this bank
     double gamma_;
-    std::vector<std::unique_ptr<piano::ContactResponse>> responses_;
+    std::unique_ptr<std::atomic<const piano::ContactResponse*>[]> responses_;
     std::vector<std::unique_ptr<piano::StrikeWorkspace>> workspaces_;
-    std::unique_ptr<piano::ContactJob> job_; // the response being built in slices
-    int job_key_ = 0, job_velocity_ = 0;
-    static bool valid(int physical_key, int velocity) noexcept {
-        return physical_key >= 21 && physical_key <= 108 && velocity >= 1 && velocity <= 127;
-    }
+    static constexpr size_t count = 88*127;
     static size_t index(int physical_key, int velocity) noexcept {
         return (size_t)(physical_key-21)*127+(size_t)velocity-1;
     }
+    friend class StrikeBuilder;
 public:
-    StrikeBank(const std::vector<piano::Key>& keys, const piano::Options& options, double gamma, bool lazy = false)
-        : keys_(keys), gamma_(gamma) {
-        if (keys.size() != 88 || !std::isfinite(gamma) || gamma <= 0)
-            throw std::invalid_argument("instrument: invalid strike bank setup");
-        responses_.resize(88*127); workspaces_.reserve(88);
-        for (const auto& key : keys) workspaces_.push_back(std::make_unique<piano::StrikeWorkspace>(key, options));
-        if (!lazy)
-            for (int key = 21; key <= 108; ++key)
-                for (int velocity = 1; velocity <= 127; ++velocity) build(key, velocity);
+    static bool valid(int physical_key, int velocity) noexcept {
+        return physical_key >= 21 && physical_key <= 108 && velocity >= 1 && velocity <= 127;
     }
+    inline StrikeBank(const std::vector<piano::Key>& keys, const piano::Options& options, double gamma, bool lazy = false);
+    ~StrikeBank() {
+        for (size_t i = 0; i < count; ++i) delete responses_[i].load(std::memory_order_relaxed);
+    }
+    StrikeBank(const StrikeBank&) = delete;
+    StrikeBank& operator=(const StrikeBank&) = delete;
+    // Any thread. Whether the response is there (it may be invalid, then the strike is rejected).
     bool has(int physical_key, int velocity) const noexcept {
-        return valid(physical_key, velocity) && responses_[index(physical_key, velocity)];
-    }
-    // Off the audio callback: allocates and runs the nonlinear contact solver, for about work mode-steps
-    // (piano::ContactJob::advance), continuing this response's unfinished build or starting it (an unfinished
-    // build of another response is dropped). Returns the work spent; the response is there once has() says so.
-    long build(int physical_key, int velocity, long work = std::numeric_limits<long>::max()) {
-        if (!valid(physical_key, velocity)) throw std::invalid_argument("instrument: invalid strike key/velocity");
-        auto& response = responses_[index(physical_key, velocity)];
-        if (response) return 0;
-        if (!job_ || job_key_ != physical_key || job_velocity_ != velocity) {
-            job_.reset();
-            job_ = std::make_unique<piano::ContactJob>(
-                keys_[(size_t)(physical_key-21)], std::clamp(std::pow(velocity/127.0, gamma_), .02, 1.0));
-            job_key_ = physical_key; job_velocity_ = velocity;
-        }
-        long spent = job_->advance(work);
-        if (job_->done()) {
-            auto job = std::move(job_);
-            response = std::make_unique<piano::ContactResponse>(std::move(*job));
-        }
-        return spent;
-    }
-    // Whether a build of this response is under way (started, not finished)
-    bool building(int physical_key, int velocity) const noexcept {
-        return job_ && job_key_ == physical_key && job_velocity_ == velocity;
+        return valid(physical_key, velocity) && responses_[index(physical_key, velocity)].load(std::memory_order_acquire);
     }
     const piano::PreparedNote* prepare(int physical_key, int velocity, uint64_t seed) noexcept {
-        if (!has(physical_key, velocity)) return nullptr;
+        if (!valid(physical_key, velocity)) return nullptr;
+        const auto* response = responses_[index(physical_key, velocity)].load(std::memory_order_acquire);
+        if (!response) return nullptr;
         auto& workspace = *workspaces_[(size_t)(physical_key-21)];
-        if (!workspace.prepare(*responses_[index(physical_key, velocity)], seed)) return nullptr;
+        if (!workspace.prepare(*response, seed)) return nullptr;
         return &workspace.note();
     }
     size_t response_storage_bytes() const noexcept {
         size_t bytes = 0;
-        for (const auto& response : responses_)
-            if (response) bytes += sizeof(piano::ContactResponse)+response->storage_bytes();
+        for (size_t i = 0; i < count; ++i)
+            if (const auto* response = responses_[i].load(std::memory_order_acquire))
+                bytes += sizeof(piano::ContactResponse)+response->storage_bytes();
         return bytes; // excludes workspaces, shared keys and allocator overhead
     }
 };
+
+// Solves a lazy bank's responses one at a time, in slices of bounded work. One builder per bank, one thread at a
+// time. With a pool, responses live there and nothing allocates after construction: for hosts without threads,
+// where it runs on the audio thread. Without one each finished response allocates. The bank must not be in use
+// any more when a builder with a pool goes.
+class StrikeBuilder {
+    StrikeBank& bank_;
+    piano::ContactJob job_;
+    std::vector<double> pool_;
+    size_t used_ = 0;
+    int key_ = 0, velocity_ = 0;
+    bool full_ = false;
+    std::vector<size_t> pooled_;
+    static constexpr size_t header = (sizeof(piano::ContactResponse)+sizeof(double)-1)/sizeof(double);
+    static_assert(alignof(piano::ContactResponse) <= alignof(double));
+public:
+    explicit StrikeBuilder(StrikeBank& bank, size_t pool_doubles = 0)
+        : bank_(bank), job_(bank.keys_), pool_(pool_doubles) {
+        if (pool_doubles) pooled_.reserve(StrikeBank::count);
+    }
+    ~StrikeBuilder() {
+        for (size_t i : pooled_)
+            bank_.responses_[i].exchange(nullptr, std::memory_order_acq_rel)->~ContactResponse();
+    }
+    StrikeBuilder(const StrikeBuilder&) = delete;
+    StrikeBuilder& operator=(const StrikeBuilder&) = delete;
+    bool busy() const noexcept { return key_ != 0; }
+    // The pool has no room left: only what is there can be played.
+    bool full() const noexcept { return full_; }
+    // Gives up an unfinished response and begins this one.
+    void start(int physical_key, int velocity) {
+        if (!StrikeBank::valid(physical_key, velocity)) throw std::invalid_argument("instrument: invalid strike key/velocity");
+        key_ = physical_key; velocity_ = velocity;
+        job_.start(bank_.keys_[(size_t)(physical_key-21)], std::clamp(std::pow(velocity/127.0, bank_.gamma_), .02, 1.0));
+    }
+    // About work mode-steps (piano::ContactJob::advance); publishes the response when it is finished. Returns the
+    // work spent, 0 if there is nothing to do.
+    long advance(long work) {
+        if (!busy()) return 0;
+        const long spent = job_.advance(work);
+        if (!job_.done()) return spent;
+        const size_t index = StrikeBank::index(key_, velocity_);
+        key_ = 0;
+        if (bank_.responses_[index].load(std::memory_order_relaxed)) return spent;
+        const piano::ContactResponse* response = nullptr;
+        if (pool_.empty()) response = new piano::ContactResponse(job_);
+        else {
+            const size_t size = header+job_.result_size();
+            if (pool_.size()-used_ < size) { full_ = true; return spent; }
+            double* place = pool_.data()+used_;
+            used_ += size;
+            response = new (place) piano::ContactResponse(job_, place+header);
+            pooled_.push_back(index);
+        }
+        bank_.responses_[index].store(response, std::memory_order_release);
+        return spent;
+    }
+};
+
+inline StrikeBank::StrikeBank(const std::vector<piano::Key>& keys, const piano::Options& options, double gamma, bool lazy)
+    : keys_(keys), gamma_(gamma), responses_(new std::atomic<const piano::ContactResponse*>[count]) {
+    for (size_t i = 0; i < count; ++i) responses_[i].store(nullptr, std::memory_order_relaxed);
+    if (keys.size() != 88 || !std::isfinite(gamma) || gamma <= 0)
+        throw std::invalid_argument("instrument: invalid strike bank setup");
+    workspaces_.reserve(88);
+    for (const auto& key : keys) workspaces_.push_back(std::make_unique<piano::StrikeWorkspace>(key, options));
+    if (lazy) return;
+    StrikeBuilder builder(*this);
+    for (int key = 21; key <= 108; ++key)
+        for (int velocity = 1; velocity <= 127; ++velocity) {
+            builder.start(key, velocity);
+            while (builder.busy()) builder.advance(std::numeric_limits<long>::max());
+        }
+}
 
 struct MidiEvent {
     enum class Type { note_on, note_off, pedal };
@@ -288,7 +340,7 @@ public:
     // Setup/stopped engine only. A replacement is built in full before it is
     // installed; failure preserves the current bank. Voicing/options are fixed
     // for the Engine lifetime. To change them, construct a new Engine off audio.
-    // A lazy cache starts empty; build_strike fills it one key and velocity at a time.
+    // A lazy cache starts empty; a StrikeBuilder on strike_bank() fills it.
     void build_strike_cache(double velocity_gamma = 1, bool lazy = false) {
         auto replacement = std::make_unique<StrikeBank>(keys_, settings_.voice_options, velocity_gamma, lazy);
         strike_bank_.swap(replacement);
@@ -298,15 +350,8 @@ public:
     bool has_strike(int key, int velocity) const noexcept {
         return strike_bank_ && valid_key(key) && strike_bank_->has(std::clamp(key,21,108), velocity);
     }
-    // Setup/stopped engine, or between process calls of a single-threaded host: allocates and solves, all at
-    // once or in slices of about work mode-steps (StrikeBank::build). Returns the work spent.
-    long build_strike(int key, int velocity, long work = std::numeric_limits<long>::max()) {
-        if (!strike_bank_ || !valid_key(key)) throw std::invalid_argument("instrument: no strike cache or invalid key");
-        return strike_bank_->build(std::clamp(key,21,108), velocity, work);
-    }
-    bool building_strike(int key, int velocity) const noexcept {
-        return strike_bank_ && valid_key(key) && strike_bank_->building(std::clamp(key,21,108), velocity);
-    }
+    // For a StrikeBuilder, which fills a lazy cache. Valid until the next build_strike_cache.
+    StrikeBank* strike_bank() noexcept { return strike_bank_.get(); }
     // Between process calls, no allocation: the output gain, and the room's wet level
     // (an effect constructed with a nonzero mix only; false otherwise or out of range).
     void set_gain(double gain) noexcept { if (std::isfinite(gain) && gain >= 0) settings_.gain = gain; }

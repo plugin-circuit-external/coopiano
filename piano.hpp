@@ -504,9 +504,16 @@ struct ContactState {
 
 // Integrate hammer + strings for at most max_slice steps, or until the hammer separates (done). The strings keep
 // their (q, qd) state for the free-vibration phase. Sliced runs compute exactly what one run does.
-inline void step_contact(const KeyParams& k, std::vector<StringModes>& strs, ContactState& st,
+inline void step_contact(const KeyParams& k, StringModes* first, size_t count, ContactState& st,
                          std::vector<double>& contact_force,
                          std::array<std::vector<double>,3>* string_force, long max_slice) {
+    struct { // the key's strings: storage may have room for more
+        StringModes* first; size_t count;
+        StringModes* begin() const noexcept { return first; }
+        StringModes* end() const noexcept { return first + count; }
+        StringModes& operator[](size_t i) const noexcept { return first[i]; }
+        size_t size() const noexcept { return count; }
+    } strs{first, count};
     constexpr int OS = 32;                  // oversampling vs FS
     const double dt = 1.0 / (FS * (double)OS);
     const int max_steps = (int)(0.030 * FS * OS);
@@ -584,7 +591,7 @@ inline ContactResult run_contact(const KeyParams& k, std::vector<StringModes>& s
     st.v_h = v_h0;
     contact_force.clear();
     if (string_force) for (auto& force : *string_force) force.clear();
-    step_contact(k, strs, st, contact_force, string_force, -1);
+    step_contact(k, strs.data(), strs.size(), st, contact_force, string_force, -1);
     return st.res;
 }
 
@@ -1804,35 +1811,63 @@ inline PreparedNote prepare_strike(const Key& key, double velocity, uint64_t see
                         key.has_damper());
 }
 
-// A ContactResponse under construction in slices, for hosts that solve on their audio thread: advance() runs
-// the contact integration for a bounded amount of work, a finished job becomes the response. The result is the
-// same as the response constructed at once.
+// The contact solver with memory of its own, for one response after the other: start() a key and velocity, advance()
+// for a bounded amount of work until done(). After construction nothing here allocates, so it may run on a thread of
+// its own or, in a host without threads, between a block's samples. The result doesn't depend on the slices.
 class ContactJob {
-    Key key_;
-    double velocity_;
+    const Key* key_ = nullptr;
+    double velocity_ = 0;
     std::vector<detail::StringModes> strings_;
+    size_t count_ = 0; // strings of the current key
     detail::ContactState state_;
     std::vector<double> force_;
     std::array<std::vector<double>,3> string_force_;
     long modes_ = 0;
     friend class ContactResponse;
 public:
-    ContactJob(const Key& key, double velocity) : key_(key), velocity_(velocity) {
-        detail::validate_velocity(velocity);
-        velocity_ = std::clamp(velocity, .02, 1.0);
-        strings_ = detail::KeyAccess::strings(key_);
-        state_.v_h = key_.parameters().hammer.maximum_velocity_mps
-            * std::pow(velocity_, key_.parameters().hammer.velocity_exponent);
-        for (const auto& s : strings_) modes_ += s.n_modes;
+    static constexpr size_t MAX_STRINGS = 3;
+    static constexpr size_t MAX_FORCE_SAMPLES = (size_t)(0.030 * FS) + 2;
+    explicit ContactJob(const std::vector<Key>& keys) : strings_(MAX_STRINGS) {
+        size_t modes = 0;
+        for (const auto& key : keys)
+            for (const auto& s : detail::KeyAccess::strings(key)) modes = std::max(modes, s.w.size());
+        for (auto& s : strings_)
+            for (auto* v : {&s.w, &s.wh, &s.sig, &s.g, &s.s_a, &s.w_br, &s.q, &s.qd}) v->reserve(modes);
+        force_.reserve(MAX_FORCE_SAMPLES);
+        for (auto& force : string_force_) force.reserve(MAX_FORCE_SAMPLES);
     }
+    ContactJob(const ContactJob&) = delete;
+    ContactJob& operator=(const ContactJob&) = delete;
+    // The key must be one of the constructor's and outlive the job.
+    void start(const Key& key, double velocity) {
+        detail::validate_velocity(velocity);
+        key_ = &key;
+        velocity_ = std::clamp(velocity, .02, 1.0);
+        const auto& strings = detail::KeyAccess::strings(key);
+        count_ = strings.size(); modes_ = 0;
+        for (size_t i = 0; i < count_; ++i) { strings_[i] = strings[i]; modes_ += strings[i].n_modes; }
+        for (size_t i = count_; i < MAX_STRINGS; ++i) strings_[i].n_modes = 0;
+        force_.clear();
+        for (auto& force : string_force_) force.clear();
+        state_ = {};
+        state_.v_h = key.parameters().hammer.maximum_velocity_mps
+            * std::pow(velocity_, key.parameters().hammer.velocity_exponent);
+    }
+    bool started() const noexcept { return key_ != nullptr; }
     bool done() const noexcept { return state_.done; }
     // Integrates for about work mode-steps (one string mode advanced by one oversampled step), at least one
-    // step; returns the mode-steps spent. Allocates as the force records grow.
+    // step; returns the mode-steps spent.
     long advance(long work) {
-        if (state_.done) return 0;
+        if (!key_ || state_.done) return 0;
         long steps = std::max(1L, work / std::max(1L, modes_)), before = state_.step;
-        detail::step_contact(key_.parameters(), strings_, state_, force_, &string_force_, steps);
+        detail::step_contact(key_->parameters(), strings_.data(), count_, state_, force_, &string_force_, steps);
         return (state_.step - before) * modes_;
+    }
+    // Doubles the finished response needs.
+    size_t result_size() const noexcept {
+        size_t size = 0;
+        for (size_t i = 0; i < count_; ++i) size += string_force_[i].size() + 2 * strings_[i].q.size();
+        return size;
     }
 };
 
@@ -1840,38 +1875,49 @@ public:
 // Construct/copy/destroy off the audio thread. Key copies share coefficients;
 // the response itself is immutable and may be read concurrently by workspaces.
 class ContactResponse {
+    struct Values {
+        const double* data = nullptr; size_t count = 0;
+        const double* begin() const noexcept { return data; }
+        const double* end() const noexcept { return data + count; }
+        size_t size() const noexcept { return count; }
+        bool empty() const noexcept { return count == 0; }
+        double operator[](size_t i) const noexcept { return data[i]; }
+    };
     Key key_;
     double velocity_;
     detail::ContactResult contact_;
-    std::array<std::vector<double>,3> force_, q_, qd_;
+    std::unique_ptr<double[]> owned_; // empty if the caller supplied the memory
+    std::array<Values,3> force_, q_, qd_;
+    size_t size_ = 0;
+    bool finite_ = true;
     friend class StrikeWorkspace;
-    static ContactJob solved(ContactJob job) { job.advance(std::numeric_limits<long>::max()); return job; }
 public:
-    ContactResponse(const Key& key, double velocity) : ContactResponse(solved(ContactJob(key, velocity))) {}
-    // From a finished job (done()); throws for an unfinished one
-    explicit ContactResponse(ContactJob&& job) : key_(job.key_), velocity_(job.velocity_) {
-        if (!job.done()) throw std::logic_error("piano: contact job is not finished");
-        contact_ = job.state_.res;
-        force_ = std::move(job.string_force_);
-        auto& strings = job.strings_;
-        bool finite = std::isfinite(contact_.duration_ms) && std::isfinite(contact_.peak_force);
-        for (size_t i = 0; i < strings.size(); ++i) {
-            q_[i] = std::move(strings[i].q); qd_[i] = std::move(strings[i].qd);
-            for (const auto* values : {&q_[i], &qd_[i], &force_[i]})
-                for (double value : *values) finite &= std::isfinite(value);
+    ContactResponse(const Key& key, double velocity) : ContactResponse([&] {
+        auto job = std::make_unique<ContactJob>(std::vector<Key>{key});
+        job->start(key, velocity);
+        job->advance(std::numeric_limits<long>::max());
+        return job;
+    }()) {}
+    explicit ContactResponse(std::unique_ptr<ContactJob> job) : ContactResponse(*job) {}
+    // From a finished job. Its values go to storage, which has job.result_size() doubles and outlives the
+    // response, or to memory of its own. Nonfinite results are marked, and rejected by StrikeWorkspace::prepare.
+    explicit ContactResponse(const ContactJob& job, double* storage = nullptr)
+        : key_(*job.key_), velocity_(job.velocity_), contact_(job.state_.res), size_(job.result_size()) {
+        if (!storage) { owned_.reset(new double[size_]); storage = owned_.get(); }
+        finite_ = job.done() && std::isfinite(contact_.duration_ms) && std::isfinite(contact_.peak_force);
+        const auto copy = [&](const std::vector<double>& from, Values& to) {
+            to = {storage, from.size()};
+            for (double value : from) { finite_ &= std::isfinite(value); *storage++ = value; }
+        };
+        for (size_t i = 0; i < job.count_; ++i) {
+            copy(job.strings_[i].q, q_[i]); copy(job.strings_[i].qd, qd_[i]);
+            copy(job.string_force_[i], force_[i]);
         }
-        if (!finite) throw std::invalid_argument("piano: unrepresentable contact response");
     }
+    bool valid() const noexcept { return finite_; }
     double velocity() const noexcept { return velocity_; }
     ContactStatus contact_status() const noexcept { return contact_.status; }
-    // Allocated vector payload, excluding this object, shared key data and
-    // allocator overhead. Capacity counts unused growth storage too.
-    size_t storage_bytes() const noexcept {
-        size_t bytes = 0;
-        for (size_t i = 0; i < 3; ++i)
-            bytes += (force_[i].capacity()+q_[i].capacity()+qd_[i].capacity())*sizeof(double);
-        return bytes;
-    }
+    size_t storage_bytes() const noexcept { return size_ * sizeof(double); }
 };
 
 // One reusable workspace per Key/options combination. Construction allocates
@@ -1935,7 +1981,7 @@ public:
     // leaves the previous note intact. Nonfinite synthesis returns false and
     // invalidates the result; neither failure throws on the audio thread.
     bool prepare(const ContactResponse& response, uint64_t seed) noexcept {
-        if (response.force_[0].empty()
+        if (!response.valid() || response.force_[0].empty()
             || &detail::KeyAccess::strings(key_) != &detail::KeyAccess::strings(response.key_))
             return false;
         detail::prep_note_into(key_.parameters(), response.velocity_, seed, note_.data_,

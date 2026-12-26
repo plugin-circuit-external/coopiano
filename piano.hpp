@@ -494,26 +494,34 @@ struct ContactResult {
     ContactStatus status = ContactStatus::not_run;
 };
 
-// Integrate hammer + strings until the hammer separates. The strings keep
-// their (q, qd) state for the free-vibration phase.
-inline ContactResult run_contact(const KeyParams& k, std::vector<StringModes>& strs,
-                                 double v_h0, std::vector<double>& contact_force,
-                                 std::array<std::vector<double>,3>* string_force = nullptr) {
+// The hammer's state between steps of a contact integration (step_contact), so it can run in slices.
+struct ContactState {
+    double y_h = 0.0, v_h = 0.0;
+    bool touched = false, separated = false, done = false;
+    int step = 0;
+    ContactResult res;
+};
+
+// Integrate hammer + strings for at most max_slice steps, or until the hammer separates (done). The strings keep
+// their (q, qd) state for the free-vibration phase. Sliced runs compute exactly what one run does.
+inline void step_contact(const KeyParams& k, std::vector<StringModes>& strs, ContactState& st,
+                         std::vector<double>& contact_force,
+                         std::array<std::vector<double>,3>* string_force, long max_slice) {
     constexpr int OS = 32;                  // oversampling vs FS
     const double dt = 1.0 / (FS * (double)OS);
     const int max_steps = (int)(0.030 * FS * OS);
 
-    double y_h = 0.0, v_h = v_h0;
-    bool touched = false;
-    ContactResult res;
-    contact_force.clear();
-    if (string_force) for (auto& force : *string_force) force.clear();
-    bool separated = false;
-    int step = 0;
-    for (; step < max_steps; ++step) {
+    double y_h = st.y_h, v_h = st.v_h;
+    bool touched = st.touched;
+    ContactResult& res = st.res;
+    bool separated = st.separated;
+    int step = st.step;
+    bool stopped = false;
+    for (long slice = 0; step < max_steps; ++step, ++slice) {
         // Finish the fractional output sample after separation. The state
         // returned below belongs exactly at contact_force.size() / FS.
-        if (separated && step % OS == 0) break;
+        if (separated && step % OS == 0) { stopped = true; break; }
+        if (slice == max_slice) break;
         // emit the bridge force at output rate so the note's waveform ramps
         // up through the strike instead of starting at a step
         if (step % OS == 0) {
@@ -562,9 +570,22 @@ inline ContactResult run_contact(const KeyParams& k, std::vector<StringModes>& s
         v_h -= dt * F_tot / k.m_h;
         y_h += dt * v_h;
     }
+    st.y_h = y_h; st.v_h = v_h; st.touched = touched; st.separated = separated; st.step = step;
+    if (!stopped && step < max_steps) return; // the slice ended first
     if (!separated) res.duration_ms = step * dt * 1000.0;
     res.status = separated ? ContactStatus::separated : ContactStatus::timed_out;
-    return res;
+    st.done = true;
+}
+
+inline ContactResult run_contact(const KeyParams& k, std::vector<StringModes>& strs,
+                                 double v_h0, std::vector<double>& contact_force,
+                                 std::array<std::vector<double>,3>* string_force = nullptr) {
+    ContactState st;
+    st.v_h = v_h0;
+    contact_force.clear();
+    if (string_force) for (auto& force : *string_force) force.clear();
+    step_contact(k, strs, st, contact_force, string_force, -1);
+    return st.res;
 }
 
 // ---------------------------------------------------------------------------
@@ -1783,6 +1804,38 @@ inline PreparedNote prepare_strike(const Key& key, double velocity, uint64_t see
                         key.has_damper());
 }
 
+// A ContactResponse under construction in slices, for hosts that solve on their audio thread: advance() runs
+// the contact integration for a bounded amount of work, a finished job becomes the response. The result is the
+// same as the response constructed at once.
+class ContactJob {
+    Key key_;
+    double velocity_;
+    std::vector<detail::StringModes> strings_;
+    detail::ContactState state_;
+    std::vector<double> force_;
+    std::array<std::vector<double>,3> string_force_;
+    long modes_ = 0;
+    friend class ContactResponse;
+public:
+    ContactJob(const Key& key, double velocity) : key_(key), velocity_(velocity) {
+        detail::validate_velocity(velocity);
+        velocity_ = std::clamp(velocity, .02, 1.0);
+        strings_ = detail::KeyAccess::strings(key_);
+        state_.v_h = key_.parameters().hammer.maximum_velocity_mps
+            * std::pow(velocity_, key_.parameters().hammer.velocity_exponent);
+        for (const auto& s : strings_) modes_ += s.n_modes;
+    }
+    bool done() const noexcept { return state_.done; }
+    // Integrates for about work mode-steps (one string mode advanced by one oversampled step), at least one
+    // step; returns the mode-steps spent. Allocates as the force records grow.
+    long advance(long work) {
+        if (state_.done) return 0;
+        long steps = std::max(1L, work / std::max(1L, modes_)), before = state_.step;
+        detail::step_contact(key_.parameters(), strings_, state_, force_, &string_force_, steps);
+        return (state_.step - before) * modes_;
+    }
+};
+
 // Seed-independent hammer/string motion at one exact normalized velocity.
 // Construct/copy/destroy off the audio thread. Key copies share coefficients;
 // the response itself is immutable and may be read concurrently by workspaces.
@@ -1792,15 +1845,15 @@ class ContactResponse {
     detail::ContactResult contact_;
     std::array<std::vector<double>,3> force_, q_, qd_;
     friend class StrikeWorkspace;
+    static ContactJob solved(ContactJob job) { job.advance(std::numeric_limits<long>::max()); return job; }
 public:
-    ContactResponse(const Key& key, double velocity) : key_(key), velocity_(velocity) {
-        detail::validate_velocity(velocity);
-        velocity_ = std::clamp(velocity, .02, 1.0);
-        auto strings = detail::KeyAccess::strings(key_);
-        std::vector<double> force;
-        double hammer = key_.parameters().hammer.maximum_velocity_mps
-            * std::pow(velocity_, key_.parameters().hammer.velocity_exponent);
-        contact_ = detail::run_contact(key_.parameters(), strings, hammer, force, &force_);
+    ContactResponse(const Key& key, double velocity) : ContactResponse(solved(ContactJob(key, velocity))) {}
+    // From a finished job (done()); throws for an unfinished one
+    explicit ContactResponse(ContactJob&& job) : key_(job.key_), velocity_(job.velocity_) {
+        if (!job.done()) throw std::logic_error("piano: contact job is not finished");
+        contact_ = job.state_.res;
+        force_ = std::move(job.string_force_);
+        auto& strings = job.strings_;
         bool finite = std::isfinite(contact_.duration_ms) && std::isfinite(contact_.peak_force);
         for (size_t i = 0; i < strings.size(); ++i) {
             q_[i] = std::move(strings[i].q); qd_[i] = std::move(strings[i].qd);
@@ -1996,7 +2049,9 @@ class Voice {
             if constexpr (Rising) longitudinal[p] = {a.longitudinal,b.longitudinal};
         }
         for (int i = 0; i < length; ++i) {
-            double value = values[i];
+            // Summed as a tree of pairs, not one mode after the other: the same values to rounding, without a
+            // chain of N dependent additions per sample
+            std::array<ModePair,N/2> samples;
             for (size_t p = 0; p < N/2; ++p) {
                 ModePair sample = weight[p]*re[p];
                 if constexpr (Rising) {
@@ -2004,9 +2059,11 @@ class Voice {
                                   longitudinal[p][1] ? onset[i] : 1.0};
                     sample *= gain;
                 }
-                value += sample[0]; value += sample[1];
+                samples[p] = sample;
             }
-            values[i] = value;
+            for (size_t width = N/2; width > 1; width /= 2)
+                for (size_t p = 0; p < width/2; ++p) samples[p] = samples[2*p] + samples[2*p+1];
+            values[i] += samples[0][0] + samples[0][1];
             for (size_t p = 0; p < N/2; ++p) {
                 ModePair mr = sr[p], mi = si[p];
                 if constexpr (Ramp) {
@@ -2212,11 +2269,14 @@ class SympatheticResonance {
     struct Mode {
         double re = 0.0, im = 0.0;
         double cosine, sine, open_radius, closed_radius, drive;
+        double a = 0.0, b = 0.0, e = 0.0; // radius * cosine, radius * sine and drive * openness, at coefficients
     };
     struct StringGroup {
         size_t begin = 0, end = 0;
         bool held = false, undamped = false;
+        bool silent = true; // every mode exactly zero: without drive it stays so, and its work is skipped
         double openness = 0.0;
+        double coefficients = -1.0; // the openness the modes' a, b and e belong to, recomputed as it moves
     };
     std::vector<Mode> modes_;
     std::array<StringGroup, 88> strings_{};
@@ -2310,6 +2370,7 @@ public:
             group.openness = group.undamped ? 1.0 : 0.0;
         }
         for (auto& mode : modes_) mode.re = mode.im = 0.0;
+        for (auto& group : strings_) group.silent = true;
     }
     // In-place dry + wet bridge force; arbitrary buffer divisions are equivalent.
     // Finite audio is a caller precondition, as for the other realtime APIs.
@@ -2325,6 +2386,23 @@ public:
         detail::validate_buffer(force.data, force.size);
         if (own_by_key) (void)own_extent(force.size, own_stride);
         if (gain_ == 0.0) return;
+        // Every string silent and no force: only the dampers move, the same steps as below
+        bool asleep = true;
+        for (const auto& group : strings_) asleep &= group.silent;
+        for (size_t i = 0; asleep && i < force.size; ++i) asleep = force.data[i] == 0.0;
+        if (asleep) {
+            for (auto& group : strings_) {
+                const double target = group.held || group.undamped ? 1.0 : pedal_lift_;
+                for (size_t i = 0; i < force.size && group.openness != target; ++i) {
+                    if (target >= 1.0) group.openness = std::min(1.0, group.openness + ramp_);
+                    else if (target <= 0.0) group.openness = std::max(0.0, group.openness - ramp_);
+                    else if (group.openness < target) group.openness = std::min(target, group.openness + ramp_);
+                    else group.openness = std::max(target, group.openness - ramp_);
+                }
+            }
+            for (size_t i = 0; i < force.size; ++i) force.data[i] = force.data[i] + gain_ * 0.0;
+            return;
+        }
         const bool withhold = own_by_key && own_drive_ < 1.0;
         const double withheld = 1.0 - own_drive_;
         for (size_t i = 0; i < force.size; ++i) {
@@ -2338,18 +2416,32 @@ public:
                 else if (target <= 0.0) group.openness = std::max(0.0, group.openness - ramp_);
                 else if (group.openness < target) group.openness = std::min(target, group.openness + ramp_);
                 else group.openness = std::max(target, group.openness - ramp_);
+                if (group.silent && (drive_input == 0.0 || group.openness == 0.0)) continue;
+                if (group.coefficients != group.openness) {
+                    group.coefficients = group.openness;
+                    for (size_t m = group.begin; m < group.end; ++m) {
+                        auto& mode = modes_[m];
+                        const double radius = mode.closed_radius
+                                            + group.openness * (mode.open_radius - mode.closed_radius);
+                        mode.a = radius * mode.cosine;
+                        mode.b = radius * mode.sine;
+                        mode.e = mode.drive * group.openness;
+                    }
+                }
+                bool silent = true;
                 for (size_t m = group.begin; m < group.end; ++m) {
                     auto& mode = modes_[m];
-                    double radius = mode.closed_radius
-                                  + group.openness * (mode.open_radius - mode.closed_radius);
-                    double re = radius * (mode.cosine * mode.re - mode.sine * mode.im)
-                              + mode.drive * group.openness * drive_input;
-                    mode.im = radius * (mode.sine * mode.re + mode.cosine * mode.im);
+                    double re = mode.a * mode.re - mode.b * mode.im + mode.e * drive_input;
+                    mode.im = mode.b * mode.re + mode.a * mode.im;
                     mode.re = re;
-                    if (std::abs(mode.re) + std::abs(mode.im) < 1e-30)
+                    // 1e-30 upstream: 1e-12, far below the output's resolution, lets silent strings (and then
+                    // the soundboard behind them) fall asleep about half as long after the last note
+                    if (std::abs(mode.re) + std::abs(mode.im) < 1e-12)
                         mode.re = mode.im = 0.0;
+                    else silent = false;
                     wet += mode.re;
                 }
+                group.silent = silent;
             }
             force.data[i] = input + gain_ * wet;
         }
@@ -2373,9 +2465,10 @@ class PartitionedConvolver {
     std::vector<std::complex<double>> Y[2], A;
     std::vector<double> prev;
     int head = 0;
+    int done = 1; // partitions already accumulated into Y for the coming block (advance); 0 is its newest
 
     void swap(PartitionedConvolver& other) noexcept {
-        std::swap(P, other.P); std::swap(head, other.head);
+        std::swap(P, other.P); std::swap(head, other.head); std::swap(done, other.done);
         std::swap(H, other.H); X.swap(other.X);
         std::swap(Y, other.Y); A.swap(other.A); prev.swap(other.prev);
     }
@@ -2433,6 +2526,31 @@ public:
         for (auto& channel : Y) std::fill(channel.begin(), channel.end(), std::complex<double>{});
         std::fill(A.begin(), A.end(), std::complex<double>{});
         std::fill(prev.begin(), prev.end(), 0.0);
+        done = 1;
+    }
+
+    // Accumulates partition p of the coming block. Inputs and responses are real, so their spectra are
+    // Hermitian: bins 0..BLOCK_SIZE suffice, process mirrors the rest.
+    // The products are written out (std::complex's checks for infinities keep the loop from vectorizing).
+    void accumulate(int p) noexcept {
+        const double* x = reinterpret_cast<const double*>(X[(head - p + P) % P].data());
+        const double* hL = reinterpret_cast<const double*>(H[0][p].data());
+        const double* hR = reinterpret_cast<const double*>(H[1][p].data());
+        double* yL = reinterpret_cast<double*>(Y[0].data());
+        double* yR = reinterpret_cast<double*>(Y[1].data());
+        for (int i = 0; i <= 2 * BLOCK_SIZE; i += 2) {
+            const double re = x[i], im = x[i + 1];
+            yL[i] += re * hL[i] - im * hL[i + 1];
+            yL[i + 1] += re * hL[i + 1] + im * hL[i];
+            yR[i] += re * hR[i] - im * hR[i + 1];
+            yR[i + 1] += re * hR[i + 1] + im * hR[i];
+        }
+    }
+    // Optional, between process calls: the older partitions only need past input, so a streaming caller
+    // spreads their work over the block, here up to filled/BLOCK_SIZE of them, instead of all in process.
+    void advance(size_t filled) noexcept {
+        const int target = 1 + (int)((size_t)(P - 1) * std::min(filled, (size_t)BLOCK_SIZE) / BLOCK_SIZE);
+        for (; done < target; ++done) accumulate(done);
     }
 
     // Exactly BLOCK_SIZE samples in each view. Input may alias either output;
@@ -2453,22 +2571,23 @@ public:
         std::copy(in, in + BLOCK_SIZE, prev.begin());
         detail::fft(A, false);
         X[head] = A;
+        for (; done < P; ++done) accumulate(done);
+        accumulate(0);
+        // Both outputs are real: one inverse transform of L + iR, its bins above BLOCK_SIZE mirrored
+        auto& Z = Y[0];
+        const auto& R = Y[1];
+        const std::complex<double> j(0.0, 1.0);
+        for (int i = 1; i < BLOCK_SIZE; ++i)
+            Z[2 * BLOCK_SIZE - i] = std::conj(Z[i]) + j * std::conj(R[i]);
+        for (int i = 0; i <= BLOCK_SIZE; ++i) Z[i] += j * R[i];
+        detail::fft(Z, true);
+        for (int i = 0; i < BLOCK_SIZE; ++i) {
+            outL[i] = Z[BLOCK_SIZE + i].real();
+            outR[i] = Z[BLOCK_SIZE + i].imag();
+        }
         std::fill(Y[0].begin(), Y[0].end(), std::complex<double>(0.0));
         std::fill(Y[1].begin(), Y[1].end(), std::complex<double>(0.0));
-        for (int p = 0; p < P; ++p) {
-            const auto& x = X[(head - p + P) % P];
-            const auto& hL = H[0][p];
-            const auto& hR = H[1][p];
-            for (int i = 0; i < 2 * BLOCK_SIZE; ++i) {
-                Y[0][i] += x[i] * hL[i];
-                Y[1][i] += x[i] * hR[i];
-            }
-        }
-        detail::fft(Y[0], true); detail::fft(Y[1], true);
-        for (int i = 0; i < BLOCK_SIZE; ++i) {
-            outL[i] = Y[0][BLOCK_SIZE + i].real();
-            outR[i] = Y[1][BLOCK_SIZE + i].real();
-        }
+        done = 1;
         head = (head + 1) % P;
     }
 };

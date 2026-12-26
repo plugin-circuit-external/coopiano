@@ -104,10 +104,17 @@ public:
     StereoReverb& operator=(StereoReverb&&) = delete;
 
     const Options& options() const noexcept { return options_; }
+    // Wet level of an effect constructed with a nonzero mix; its tail keeps running at zero.
+    // No allocation. False (unchanged) for a bypassed construction or a value outside [0,1].
+    bool set_mix(double mix) noexcept {
+        if (lines_[0].samples.empty() || !(mix >= 0 && mix <= 1)) return false;
+        options_.mix = mix;
+        return true;
+    }
     // Conservative tail after the final input: two nominal T60s plus predelay
     // and a small allowance for input diffusion/filter delay. Zero in bypass.
     size_t tail_samples() const noexcept {
-        return options_.mix == 0 ? 0 : (size_t)std::ceil(sample_rate_
+        return lines_[0].samples.empty() ? 0 : (size_t)std::ceil(sample_rate_
             * (2.0 * options_.decay_seconds + options_.predelay_ms / 1000.0 + .15));
     }
     void reset() noexcept {
@@ -127,7 +134,7 @@ public:
         std::less<const double*> before;
         if (before(left, right + count) && before(right, left + count))
             throw std::invalid_argument("reverb channels must not overlap");
-        if (options_.mix == 0) return;
+        if (lines_[0].samples.empty()) return; // constructed with zero mix: bypassed
         constexpr double norm = .3535533905932737622; // 1/sqrt(8)
         constexpr double input_right[] = {1,1,1,1,-1,-1,-1,-1};
         constexpr double output_left[] = {1,1,-1,-1,1,1,-1,-1};

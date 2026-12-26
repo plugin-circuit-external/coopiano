@@ -6,9 +6,10 @@
 
     - Strikes. Each key and velocity needs a solution of the hammer's contact, milliseconds of work. A thread of our own solves
       them, the audio thread asks for them and finds them through atomics. Where a host refuses threads (a web page in one audio
-      worklet), the audio thread solves in slices, a sixth of the time or a quarter while a note waits, from memory taken before.
+      worklet), the audio thread solves in slices, a sixth of the time or a quarter while a note waits, less when playing needs it,
+      in memory taken before: eight velocities of each key stay for good, of the others the oldest make room for new ones.
       A missing strike is played at once with the nearest velocity there is (up to 8 of 127 away) and solved for the next time.
-      Only a note without such a neighbour waits, a few milliseconds, in the first seconds.
+      Only in the first seconds a note can be without such a neighbour. It waits then, a chord of many keys up to a second.
     - Values go between the threads through atomics and rings: no locks, no allocations, no logging in process().
     - Values the host changed reach the page (ui/index.html) through on_main_thread, at most 50 times a second. The page doesn't
       ask for them: Safari stops the timers of a frame that nobody has clicked yet.
@@ -90,20 +91,33 @@ class StrikeSolver
 public:
     struct Strike { uint8_t key = 0, velocity = 0; };
 
-    // Every velocity has a neighbour within 2 (thread) or 8 (none) once the fill is through
-    static constexpr int threadVelocities = 31, slicedVelocities = 8;
-    static constexpr size_t poolDoubles = 1500000; // 12 MB, about 1900 strikes. The fill needs 700
+    // Solved for every key first and kept for good. Every velocity is within 8 of one of them.
+    static constexpr std::array<uint8_t, 8> base { 59, 93, 25, 127, 76, 42, 110, 8 };
+    static constexpr int nearest = 8;
+    // With a thread these follow. Every velocity is then within 2 of a solved one.
+    static constexpr int spacing = 5, firstExtra = 3;
 
-    explicit StrikeSolver (instrument::StrikeBank& b) : bank (b)
+    // Without a thread: memory for the base set, which takes 463689 doubles, and for some 1500 other strikes
+    static constexpr size_t baseDoubles = 500000, otherDoubles = 1000000; // 12 MB
+
+    explicit StrikeSolver (instrument::StrikeBank& b, const std::vector<Event>& e) : bank (b), pending (e)
     {
-        bool taken[128] {};
-        size_t n = 0;
-        for (int step = 64; step >= 1; step /= 2)
-            for (int v = step; v <= 127; v += step)
-                if (! std::exchange (taken[v], true))
-                    velocities[n++] = (uint8_t) v;
+        for (const auto v : base)
+            velocities[velocityCount++] = v;
+        baseCount = velocityCount;
+        for (int v = firstExtra; v <= 127; v += spacing)
+            if (! isBase (v))
+                velocities[velocityCount++] = (uint8_t) v;
     }
     ~StrikeSolver() { stop(); }
+
+    static bool isBase (int velocity) noexcept { return std::find (base.begin(), base.end(), velocity) != base.end(); }
+
+    static int nearestBase (int velocity) noexcept
+    {
+        return *std::min_element (base.begin(), base.end(),
+                                  [&] (int a, int b) { return std::abs (a - velocity) < std::abs (b - velocity); });
+    }
 
     // Main thread, no process() running
     void start()
@@ -121,7 +135,7 @@ public:
         {
             // Some strikes may be there already, solved by a thread that has ended: they stay
             builder.reset();
-            builder = std::make_unique<instrument::StrikeBuilder> (bank, poolDoubles);
+            builder = std::make_unique<instrument::StrikeBuilder> (bank, baseDoubles, otherDoubles);
             sliced = true;
         }
     }
@@ -136,7 +150,7 @@ public:
     bool isSliced() const noexcept { return sliced; }
 
     // Audio thread
-    void need (int key, int velocity) noexcept { urgent.push ({ (uint8_t) key, (uint8_t) velocity }); }
+    bool need (int key, int velocity) noexcept { return urgent.push ({ (uint8_t) key, (uint8_t) velocity }); }
     void want (int key, int velocity) noexcept { wanted.push ({ (uint8_t) key, (uint8_t) velocity }); }
 
     // Audio thread without a solver thread: about this many milliseconds of solving
@@ -145,7 +159,7 @@ public:
         if (idle && urgent.front() == nullptr && wanted.front() == nullptr)
             return;
         const auto start = std::chrono::steady_clock::now();
-        const long spent = step ((long) (budgetMs * workPerMs), slicedVelocities);
+        const long spent = step ((long) (budgetMs * workPerMs), baseCount);
         measuredWork += (double) spent;
         measuredMs += std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - start).count();
         if (measuredMs >= 50.0) // the clock may tick in whole milliseconds
@@ -155,17 +169,16 @@ public:
         }
     }
 
-    // Audio thread, offline without a solver thread: until everything asked for is there
+    // Audio thread, offline without a solver thread: until everything asked for is there. Ends in any case: each strike is
+    // solved once, and one that finds no room because of the pending events is given up.
     void finishNeeded() noexcept
     {
         while (urgent.front() != nullptr || (builder->busy() && isUrgent))
-            step (1000000, slicedVelocities);
+            step (1000000, baseCount);
     }
 
-    bool exhausted() const noexcept { return sliced && builder->full(); }
-
 private:
-    bool next (int fillVelocities) noexcept
+    bool next (size_t fillVelocities) noexcept
     {
         Strike s;
         while (urgent.pop (s))
@@ -174,7 +187,7 @@ private:
         while (wanted.pop (s))
             if (! bank.has (s.key, s.velocity))
                 return begin (s, false);
-        for (; fillIndex < (size_t) fillVelocities * 88; ++fillIndex)
+        for (; fillIndex < fillVelocities * 88; ++fillIndex)
         {
             s = { (uint8_t) (21 + fillIndex % 88), velocities[fillIndex / 88] };
             if (! bank.has (s.key, s.velocity))
@@ -185,17 +198,23 @@ private:
 
     bool begin (Strike s, bool isNeeded) noexcept
     {
-        builder->start (s.key, s.velocity);
+        builder->start (s.key, s.velocity, isBase (s.velocity));
         isUrgent = isNeeded;
         return true;
     }
 
     // Work in mode-steps. An unfinished strike that nobody waits for makes room for one that is needed.
-    long step (long work, int fillVelocities) noexcept
+    long step (long work, size_t fillVelocities) noexcept
     {
+        // Without a thread, a strike that an event of this block will play has to stay
+        const auto isPending = [this] (int key, int velocity) {
+            return std::any_of (pending.begin(), pending.end(), [=] (const Event& e) {
+                return e.type == Event::Type::note_on && std::clamp (e.key, 21, 108) == key && e.velocity == velocity;
+            });
+        };
         constexpr long setup = 20000; // copying a key's strings, about
         long spent = 0;
-        while (spent < work && ! builder->full())
+        while (spent < work)
         {
             if (! builder->busy() || (! isUrgent && urgent.front() != nullptr))
             {
@@ -208,7 +227,7 @@ private:
                 spent += setup;
             }
             else
-                spent += builder->advance (work - spent);
+                spent += builder->advance (work - spent, isPending);
         }
         return spent;
     }
@@ -216,13 +235,15 @@ private:
     void run() noexcept
     {
         while (! quit.load (std::memory_order_acquire))
-            if (step (500000, threadVelocities) == 0)
+            if (step (500000, velocityCount) == 0)
                 std::this_thread::sleep_for (std::chrono::milliseconds (5));
     }
 
     instrument::StrikeBank& bank;
+    const std::vector<Event>& pending; // read only without a thread
     std::unique_ptr<instrument::StrikeBuilder> builder;
-    std::array<uint8_t, 127> velocities {};
+    std::array<uint8_t, 64> velocities {}; // the base set, then the others
+    size_t velocityCount = 0, baseCount = 0;
     Ring<Strike, 1024> urgent;
     Ring<Strike, 256> wanted;
     size_t fillIndex = 0;
@@ -259,14 +280,14 @@ struct Coopiano
 
     // Audio thread
     static constexpr size_t maxEvents = 2048, maxWaiting = 512;
-    static constexpr int nearestVelocity = 8;
     std::vector<Event> events;                // of the next adapter call
     std::array<Event, maxWaiting> waiting {}; // notes without a strike, and what follows on their keys
-    size_t waitingCount = 0;
+    size_t waitingCount = 0, waitingNotes = 0;
     std::array<double, 16> midiPedal {};
     uint64_t noteSequence = 1;
 
     size_t sincePageUpdate = 0;
+    double playingLoad = 0, playingMs = 0, audioMs = 0; // of playing alone, 1 = all of the time there is
 
     std::atomic<bool> guiCreated { false };
 
@@ -292,7 +313,7 @@ struct Coopiano
         {
             engine = std::make_unique<instrument::Engine>();
             engine->build_strike_cache (1.0, true);
-            solver = std::make_unique<StrikeSolver> (*engine->strike_bank());
+            solver = std::make_unique<StrikeSolver> (*engine->strike_bank(), events);
             adapter = std::make_unique<piano_host::Adapter> (*engine);
             events.reserve (maxEvents);
             return true;
@@ -340,7 +361,7 @@ struct Coopiano
 
     void clear()
     {
-        waitingCount = 0;
+        waitingCount = waitingNotes = 0;
         midiPedal.fill (0.0);
         for (auto& flag : forAudio)
             flag.store (true, std::memory_order_release);
@@ -392,7 +413,7 @@ struct Coopiano
 
     int nearestSolved (int key, int velocity) const
     {
-        for (int distance = 1; distance <= nearestVelocity; ++distance)
+        for (int distance = 1; distance <= StrikeSolver::nearest; ++distance)
             for (const int v : { velocity - distance, velocity + distance })
                 if (engine->has_strike (key, v))
                     return v;
@@ -405,10 +426,22 @@ struct Coopiano
                             [&] (const Event& e) { return e.key == key && e.channel == channel; });
     }
 
+    bool endsWaitingNote (const Event& event) const
+    {
+        for (size_t i = waitingCount; i-- > 0;)
+            if (waiting[i].key == event.key && waiting[i].channel == event.channel)
+                return waiting[i].type == Event::Type::note_on;
+        return false;
+    }
+
     void wait (const Event& event)
     {
-        if (waitingCount < maxWaiting)
+        // One note off at most follows each note on, so there is always room for it
+        if (event.type == Event::Type::note_on ? waitingNotes < maxWaiting / 2 : endsWaitingNote (event))
+        {
+            waitingNotes += event.type == Event::Type::note_on;
             waiting[waitingCount++] = event;
+        }
     }
 
     // velocity 0: off
@@ -435,14 +468,24 @@ struct Coopiano
 
         if (offline.load (std::memory_order_relaxed)) // nobody is listening: the exact strike, at its sample
         {
-            solver->need (physical (key), velocity);
-            if (solver->isSliced())
-                solver->finishNeeded();
-            else
+            if (! solver->isSliced())
+            {
+                while (! solver->need (physical (key), velocity))
+                    std::this_thread::yield();
                 while (! engine->has_strike (key, velocity))
                     std::this_thread::yield();
-            if (engine->has_strike (key, velocity))
                 return push (event);
+            }
+            // The base set's strike always finds room, should the block's other notes need all of the memory
+            for (const int v : { velocity, StrikeSolver::nearestBase (velocity) })
+            {
+                solver->finishNeeded();
+                solver->need (physical (key), v);
+                solver->finishNeeded();
+                event.velocity = v;
+                if (engine->has_strike (key, v))
+                    return push (event);
+            }
         }
         if (const int neighbour = nearestSolved (key, velocity); neighbour > 0)
         {
@@ -450,11 +493,8 @@ struct Coopiano
             event.velocity = neighbour;
             return push (event);
         }
-        if (! solver->exhausted())
-        {
-            solver->need (physical (key), velocity);
-            wait (event);
-        }
+        solver->need (physical (key), velocity);
+        wait (event); // until the strike is there, or a neighbour, which the fill brings at the latest
     }
 
     // -1 stands for all
@@ -481,14 +521,17 @@ struct Coopiano
             if ((mask & bit) == 0 && on && ! engine->has_strike (event.key, event.velocity))
                 if (const int neighbour = nearestSolved (event.key, event.velocity); neighbour > 0)
                     event.velocity = neighbour;
-            if ((mask & bit) != 0 || (on && ! engine->has_strike (event.key, event.velocity) && ! solver->exhausted()))
+            if ((mask & bit) != 0 || (on && ! engine->has_strike (event.key, event.velocity)))
             {
                 mask |= bit;
                 waiting[kept++] = event;
                 continue;
             }
             if (on)
+            {
                 mask |= bit;
+                --waitingNotes;
+            }
             event.offset = 0;
             push (event);
         }
@@ -507,6 +550,25 @@ struct Coopiano
         }
         else if (status == 0xb0 && (data[1] == 120 || data[1] == 123))
             noteOff (offset, channel, -1);
+    }
+
+    // --- without a solver thread --------------------------------------------------------------------------------------
+
+    // The part of a block that solving may take: a sixth, a quarter while a note waits, less if playing leaves less room
+    double solvingShare() const noexcept
+    {
+        const double room = 0.55 - playingLoad;
+        return waitingCount > 0 ? std::clamp (room, 0.06, 0.25) : std::clamp (room, 0.01, 1.0 / 6.0);
+    }
+
+    void measureLoad (double playedMs, double blockMs) noexcept
+    {
+        playingMs += playedMs;
+        audioMs += blockMs;
+        if (audioMs < 100.0) // the clock may tick in whole milliseconds
+            return;
+        playingLoad += 0.5 * (playingMs / audioMs - playingLoad);
+        playingMs = audioMs = 0;
     }
 
     // --- process ------------------------------------------------------------------------------------------------------
@@ -540,11 +602,15 @@ struct Coopiano
         for (clap_id id = 0; id < paramCount; ++id)
             if (forAudio[id].exchange (false, std::memory_order_acq_rel))
                 apply (id, 0);
-        if (solver->isSliced())
+        const bool sliced = solver->isSliced();
+        const double blockMs = 1000.0 * (double) frames / sampleRate;
+        if (sliced)
         {
-            const double blockMs = 1000.0 * (double) frames / sampleRate;
-            solver->slice (blockMs * (waitingCount > 0 ? 1.0 / 4.0 : 1.0 / 6.0));
+            if (offline.load (std::memory_order_relaxed))
+                solver->finishNeeded();
+            solver->slice (blockMs * solvingShare());
         }
+        const auto playingStart = sliced ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
         if (waitingCount > 0)
             serveWaiting();
 
@@ -598,6 +664,8 @@ struct Coopiano
             std::fill_n (left, frames, 0.0f);
             std::fill_n (right, frames, 0.0f);
         }
+        if (sliced)
+            measureLoad (std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - playingStart).count(), blockMs);
         if (block.out_events != nullptr)
             writeEvents (*block.out_events);
         sincePageUpdate += frames;

@@ -91,7 +91,8 @@ public:
 // The velocity curve is baked into the bank: exact mapped values, no rounding
 // to a different velocity or interpolation. Workspaces belong to the audio owner.
 // A lazy bank starts empty and is filled by one StrikeBuilder, on any thread:
-// a response is published once, complete, and stays until the bank goes.
+// a response is published complete. It stays until the bank goes, or until a
+// builder with memory of its own needs the place, on the audio owner's thread.
 class StrikeBank {
     const std::vector<piano::Key>& keys_; // the engine's, which outlives this bank
     double gamma_;
@@ -134,42 +135,71 @@ public:
 };
 
 // Solves a lazy bank's responses one at a time, in slices of bounded work. One builder per bank, one thread at a
-// time. With a pool, responses live there and nothing allocates after construction: for hosts without threads,
-// where it runs on the audio thread. Without one each finished response allocates. The bank must not be in use
-// any more when a builder with a pool goes.
+// time. Without memory of its own each finished response allocates. With it nothing allocates after construction:
+// for hosts without threads, where it runs on the audio thread. Responses started with keep = true then stay in the
+// first part of that memory, the others go round in the second, where a new one takes the place of the oldest. The
+// bank must not be in use any more when such a builder goes.
 class StrikeBuilder {
     StrikeBank& bank_;
     piano::ContactJob job_;
-    std::vector<double> pool_;
-    size_t used_ = 0;
+    std::vector<double> kept_, ring_;
+    size_t kept_used_ = 0, ring_next_ = 0;
     int key_ = 0, velocity_ = 0;
-    bool full_ = false;
-    std::vector<size_t> pooled_;
+    bool keep_ = false;
+    struct Entry { size_t index, place; };
+    std::vector<Entry> kept_entries_, ring_entries_; // the latter a queue, oldest first
+    size_t oldest_ = 0, entries_ = 0;
     static constexpr size_t header = (sizeof(piano::ContactResponse)+sizeof(double)-1)/sizeof(double);
     static_assert(alignof(piano::ContactResponse) <= alignof(double));
+
+    void remove(size_t index) noexcept {
+        bank_.responses_[index].exchange(nullptr, std::memory_order_acq_rel)->~ContactResponse();
+    }
+    template <class InUse> bool drop_oldest(const InUse& in_use) {
+        const size_t index = ring_entries_[oldest_].index;
+        if (in_use((int)(index/127)+21, (int)(index%127)+1)) return false;
+        remove(index);
+        oldest_ = (oldest_+1)%ring_entries_.size(); --entries_;
+        return true;
+    }
+    // Room for size doubles in the ring, null if a response in use is in the way.
+    template <class InUse> double* ring_room(size_t size, const InUse& in_use) {
+        if (size > ring_.size()) return nullptr;
+        const auto oldest_place = [this] { return ring_entries_[oldest_].place; };
+        if (ring_next_+size > ring_.size()) {
+            while (entries_ && oldest_place() >= ring_next_)
+                if (!drop_oldest(in_use)) return nullptr;
+            ring_next_ = 0;
+        }
+        while (entries_ && oldest_place() >= ring_next_ && oldest_place() < ring_next_+size)
+            if (!drop_oldest(in_use)) return nullptr;
+        return ring_.data()+ring_next_;
+    }
 public:
-    explicit StrikeBuilder(StrikeBank& bank, size_t pool_doubles = 0)
-        : bank_(bank), job_(bank.keys_), pool_(pool_doubles) {
-        if (pool_doubles) pooled_.reserve(StrikeBank::count);
+    explicit StrikeBuilder(StrikeBank& bank, size_t kept_doubles = 0, size_t ring_doubles = 0)
+        : bank_(bank), job_(bank.keys_), kept_(kept_doubles), ring_(ring_doubles) {
+        if (!ring_doubles) return;
+        kept_entries_.reserve(StrikeBank::count);
+        ring_entries_.resize(StrikeBank::count);
     }
     ~StrikeBuilder() {
-        for (size_t i : pooled_)
-            bank_.responses_[i].exchange(nullptr, std::memory_order_acq_rel)->~ContactResponse();
+        for (const auto& entry : kept_entries_) remove(entry.index);
+        while (entries_) drop_oldest([](int, int) { return false; });
     }
     StrikeBuilder(const StrikeBuilder&) = delete;
     StrikeBuilder& operator=(const StrikeBuilder&) = delete;
     bool busy() const noexcept { return key_ != 0; }
-    // The pool has no room left: only what is there can be played.
-    bool full() const noexcept { return full_; }
+    size_t kept_doubles_used() const noexcept { return kept_used_; }
     // Gives up an unfinished response and begins this one.
-    void start(int physical_key, int velocity) {
+    void start(int physical_key, int velocity, bool keep = true) {
         if (!StrikeBank::valid(physical_key, velocity)) throw std::invalid_argument("instrument: invalid strike key/velocity");
-        key_ = physical_key; velocity_ = velocity;
+        key_ = physical_key; velocity_ = velocity; keep_ = keep;
         job_.start(bank_.keys_[(size_t)(physical_key-21)], std::clamp(std::pow(velocity/127.0, bank_.gamma_), .02, 1.0));
     }
     // About work mode-steps (piano::ContactJob::advance); publishes the response when it is finished. Returns the
-    // work spent, 0 if there is nothing to do.
-    long advance(long work) {
+    // work spent, 0 if there is nothing to do. in_use(key, velocity) says which responses must not go now. If one of
+    // them is in the way, the finished response is given up.
+    template <class InUse> long advance(long work, const InUse& in_use) {
         if (!busy()) return 0;
         const long spent = job_.advance(work);
         if (!job_.done()) return spent;
@@ -177,18 +207,24 @@ public:
         key_ = 0;
         if (bank_.responses_[index].load(std::memory_order_relaxed)) return spent;
         const piano::ContactResponse* response = nullptr;
-        if (pool_.empty()) response = new piano::ContactResponse(job_);
-        else {
-            const size_t size = header+job_.result_size();
-            if (pool_.size()-used_ < size) { full_ = true; return spent; }
-            double* place = pool_.data()+used_;
-            used_ += size;
+        const size_t size = header+job_.result_size();
+        if (ring_.empty()) response = new piano::ContactResponse(job_);
+        else if (keep_ && kept_.size()-kept_used_ >= size) {
+            double* place = kept_.data()+kept_used_;
             response = new (place) piano::ContactResponse(job_, place+header);
-            pooled_.push_back(index);
+            kept_entries_.push_back({index, kept_used_});
+            kept_used_ += size;
+        } else {
+            double* place = ring_room(size, in_use);
+            if (!place) return spent;
+            response = new (place) piano::ContactResponse(job_, place+header);
+            ring_entries_[(oldest_+entries_++)%ring_entries_.size()] = {index, ring_next_};
+            ring_next_ += size;
         }
         bank_.responses_[index].store(response, std::memory_order_release);
         return spent;
     }
+    long advance(long work) { return advance(work, [](int, int) { return false; }); }
 };
 
 inline StrikeBank::StrikeBank(const std::vector<piano::Key>& keys, const piano::Options& options, double gamma, bool lazy)
